@@ -1,0 +1,45 @@
+name: Check YASNO Schedule
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: check-schedule
+  cancel-in-progress: false
+
+jobs:
+  check-schedule:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run schedule check
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          THREAD_ID: ${{ secrets.THREAD_ID }}
+          TARGET_QUEUE: "17.1"
+          STATE_FILE: "dtek_17_1_state.json"
+        run: python check_schedule.py
+
+      - name: Commit updated state if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dtek_17_1_state.json
+          if ! git diff --staged --quiet; then
+            git commit -m "Update schedule state"
+            git push
+          fi
