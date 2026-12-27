@@ -7,9 +7,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 import requests
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
-THREAD_ID = int(os.environ["THREAD_ID"])
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
+CHAT_ID = os.environ["CHAT_ID"].strip()
+THREAD_ID = int(os.environ["THREAD_ID"].strip())
 TARGET_QUEUE = os.environ.get("TARGET_QUEUE", "17.1")
 STATE_FILE = os.environ.get("STATE_FILE", "dtek_17_1_state.json")
 LOCAL_TZ = ZoneInfo("Europe/Kyiv")
@@ -40,7 +40,9 @@ def send_to_topic(text: str) -> None:
         "parse_mode": "HTML",
     }
     resp = requests.post(f"{TG_API_BASE}/sendMessage", json=payload, timeout=15)
-    resp.raise_for_status()
+    if not resp.ok:
+        print(f"[TG ERROR] status={resp.status_code} body={resp.text}")
+        resp.raise_for_status()
 
 
 def parse_date_key(date_str: str) -> date | None:
