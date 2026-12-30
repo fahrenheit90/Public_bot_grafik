@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta
 import html
 import json
 import os
+import re
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -16,10 +17,15 @@ LOCAL_TZ = ZoneInfo("Europe/Kyiv")
 
 EMERGENCY_KEY = "_emergency_active"
 EMERGENCY_STATUS = "EmergencyShutdowns"
+SOURCE_YASNO = "YASNO API"
+SOURCE_ALERTS = "alerts.energy"
 
 YASNO_URL = (
     "https://app.yasno.ua/api/blackout-service/public/shutdowns/"
     "regions/3/dsos/301/planned-outages"
+)
+ALERTS_ENERGY_BASE_URL = (
+    "https://alerts.energy/dnipropetrovska-oblast/dtek-oblenergo"
 )
 REGION_LABEL = "Днепр и область — ДТЭК"
 WEEKDAYS_RU = [
@@ -31,6 +37,20 @@ WEEKDAYS_RU = [
     "Суббота",
     "Воскресенье",
 ]
+
+ALERTS_UPDATED_RE = re.compile(
+    r'Оновлення графіка обраної черги(?:(?!</p>).)*?<time[^>]*datetime="([^"]+)"',
+    re.DOTALL,
+)
+ALERTS_INTERVAL_RE = re.compile(
+    r'<time[^>]*datetime="([^"]+)"[^>]*>(\d{2}:\d{2})</time>\s*'
+    r'<span[^>]*aria-label="до"[^>]*>[^<]*</span>\s*'
+    r'<time[^>]*datetime="([^"]+)"[^>]*>(\d{2}:\d{2})</time>'
+)
+ALERTS_UNPUBLISHED_MARKERS = (
+    "Графік на обрану дату ще не опублікований",
+    "Інтервали ще не опубліковано",
+)
 
 TG_API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -213,6 +233,103 @@ def fetch_from_yasno(
     return parse_yasno_data(data, today_dt)
 
 
+def _format_alerts_interval(
+    start_iso: str, end_iso: str, expected_date: date
+) -> list[str] | None:
+    try:
+        start_dt = datetime.fromisoformat(
+            start_iso.replace("Z", "+00:00")
+        ).astimezone(LOCAL_TZ)
+        end_dt = datetime.fromisoformat(
+            end_iso.replace("Z", "+00:00")
+        ).astimezone(LOCAL_TZ)
+    except ValueError:
+        return None
+
+    if start_dt.date() != expected_date or end_dt <= start_dt:
+        return None
+
+    start_str = start_dt.strftime("%H:%M")
+    if end_dt.date() == expected_date:
+        end_str = end_dt.strftime("%H:%M")
+    elif (
+        end_dt.date() == expected_date + timedelta(days=1)
+        and end_dt.hour == 0
+        and end_dt.minute == 0
+    ):
+        end_str = "24:00"
+    else:
+        return None
+
+    return [start_str, end_str]
+
+
+def parse_alerts_energy_html(
+    html_text: str, expected_date: date
+) -> tuple[str | None, list[list[str]] | None]:
+    updated_match = ALERTS_UPDATED_RE.search(html_text)
+    updated_str = format_updated_at(updated_match.group(1)) if updated_match else None
+
+    intervals: list[list[str]] = []
+    for match in ALERTS_INTERVAL_RE.finditer(html_text):
+        pair = _format_alerts_interval(
+            match.group(1), match.group(3), expected_date
+        )
+        if pair is not None:
+            intervals.append(pair)
+
+    if intervals:
+        return updated_str, merge_intervals(intervals)
+
+    if any(marker in html_text for marker in ALERTS_UNPUBLISHED_MARKERS):
+        print(
+            f"[ALERTS.ENERGY] Для {expected_date.strftime('%d.%m.%Y')} "
+            "график ещё не опубликован."
+        )
+    else:
+        print(
+            f"[ALERTS.ENERGY] Для {expected_date.strftime('%d.%m.%Y')} "
+            "интервалы не найдены."
+        )
+    return updated_str, None
+
+
+def fetch_from_alerts_energy(
+    expected_date: date, is_tomorrow: bool
+) -> tuple[str | None, list[list[str]] | None]:
+    url = f"{ALERTS_ENERGY_BASE_URL}/{TARGET_QUEUE}"
+    if is_tomorrow:
+        url = f"{url}/zavtra"
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=20)
+        resp.raise_for_status()
+        updated_str, intervals = parse_alerts_energy_html(resp.text, expected_date)
+        print(
+            f"[ALERTS.ENERGY] HTTP {resp.status_code} | "
+            f"{expected_date.strftime('%d.%m.%Y')} | "
+            f"обновлено={updated_str or 'неизвестно'} | "
+            f"{format_day_status_log(intervals)}"
+        )
+        return updated_str, intervals
+    except Exception as exc:
+        print(
+            f"[ALERTS.ENERGY ERROR] {url} -> {type(exc).__name__}: {exc}"
+        )
+        return None, None
+
+
 def format_day_status_log(outages: list[list[str]] | None) -> str:
     if outages is None:
         return "информации нет"
@@ -227,6 +344,7 @@ def build_emergency_message(
     today_str: str,
     today_status: str | None,
     restored_outages: list[list[str]] | None = None,
+    restored_source: str | None = None,
 ) -> str:
     if is_emergency_now:
         title = "🚨 <b>Введены экстренные отключения!</b>"
@@ -236,24 +354,31 @@ def build_emergency_message(
         status_text = html.escape(format_status_ru(today_status))
         body = f"На <b>{today_str}</b>: {status_text}."
         if restored_outages is not None:
+            src_note = (
+                f" ({html.escape(restored_source)})"
+                if restored_source and restored_source != SOURCE_YASNO
+                else ""
+            )
             if len(restored_outages) == 0:
-                body += "\n• отключений не планируется"
+                body += f"\n• отключений не планируется{src_note}"
             else:
                 intervals = "\n".join(f"• {s} – {e}" for s, e in restored_outages)
-                body += f"\n\nГрафик на <b>{today_str}</b>:\n{intervals}"
+                body += f"\n\nГрафик на <b>{today_str}</b>{src_note}:\n{intervals}"
 
     return "\n".join([
         f"{title}\n",
         f"⚡️ <b>{REGION_LABEL} | Группа {TARGET_QUEUE}</b>",
         f"🕒 <i>Обновлено: {html.escape(updated_str)}</i>",
-        "📡 <i>Источник: YASNO API</i>\n",
+        f"📡 <i>Источник: {SOURCE_YASNO}</i>\n",
         body,
     ])
 
 
 def build_message(
-    updated_str: str,
+    yasno_updated_str: str,
+    alerts_updated_by_date: dict[str, str],
     current_days: dict[str, list[list[str]] | None],
+    day_sources: dict[str, str],
     day_meta: dict[str, tuple[str, str]],
     day_notes: dict[str, str],
     is_first_run: bool,
@@ -267,26 +392,60 @@ def build_message(
     else:
         prefix = "🆕 <b>Добавлен новый график!</b>\n\n"
 
+    published_sources = {
+        day_sources[d]
+        for d, outages in current_days.items()
+        if outages is not None and d in day_sources
+    }
+    has_yasno = SOURCE_YASNO in published_sources
+    has_alerts = SOURCE_ALERTS in published_sources
+
+    alerts_timestamps = [
+        alerts_updated_by_date[d]
+        for d, outages in current_days.items()
+        if outages is not None
+        and day_sources.get(d) == SOURCE_ALERTS
+        and d in alerts_updated_by_date
+    ]
+    alerts_updated_str = alerts_timestamps[0] if alerts_timestamps else "неизвестно"
+
     lines = [
         f"{prefix}⚡️ <b>{REGION_LABEL} | Группа {TARGET_QUEUE}</b>",
-        f"🕒 <i>Обновлено: {html.escape(updated_str)}</i>",
-        "📡 <i>Источник: YASNO API</i>\n",
     ]
+    if has_yasno and has_alerts:
+        lines.append(f"🕒 <i>Обновлено YASNO: {html.escape(yasno_updated_str)}</i>")
+        lines.append(
+            f"🕒 <i>Обновлено {SOURCE_ALERTS}: {html.escape(alerts_updated_str)}</i>"
+        )
+        lines.append(
+            f"📡 <i>Источник: {SOURCE_YASNO} + {SOURCE_ALERTS} (резерв)</i>\n"
+        )
+    elif has_alerts:
+        lines.append(f"🕒 <i>Обновлено: {html.escape(alerts_updated_str)}</i>")
+        lines.append(
+            f"📡 <i>Источник: {SOURCE_ALERTS} (резерв; на YASNO данных нет)</i>\n"
+        )
+    else:
+        lines.append(f"🕒 <i>Обновлено: {html.escape(yasno_updated_str)}</i>")
+        lines.append(f"📡 <i>Источник: {SOURCE_YASNO}</i>\n")
 
     for formatted_date, outages in current_days.items():
         day_label, weekday = day_meta.get(formatted_date, ("", ""))
         meta_parts = [p for p in (day_label, weekday) if p]
         meta = f" ({', '.join(meta_parts)})" if meta_parts else ""
 
-        tag = ""
+        tags: list[str] = []
         if formatted_date in new_dates:
-            tag = " <i>• новое</i>"
+            tags.append("<i>• новое</i>")
         elif formatted_date in modified_dates:
-            tag = " <i>• изменено</i>"
+            tags.append("<i>• изменено</i>")
+        if outages is not None and day_sources.get(formatted_date) == SOURCE_ALERTS:
+            tags.append(f"<i>• {SOURCE_ALERTS}</i>")
+        tag_str = f" {' '.join(tags)}" if tags else ""
 
-        lines.append(f"📅 <b>{formatted_date}</b>{meta}{tag}:")
+        lines.append(f"📅 <b>{formatted_date}</b>{meta}{tag_str}:")
+        note = day_notes.get(formatted_date)
         if outages is None:
-            note = day_notes.get(formatted_date)
             if note:
                 lines.append(f"  • информации нет ({html.escape(note)})")
             else:
@@ -294,6 +453,10 @@ def build_message(
         elif len(outages) == 0:
             lines.append("  • отключений не планируется")
         else:
+            if note == "экстренные отключения":
+                lines.append(
+                    "  <i>⚠️ Экстренные отключения — график может не действовать</i>"
+                )
             for start, end in outages:
                 lines.append(f"  • {start} – {end}")
 
@@ -327,12 +490,32 @@ def main() -> None:
 
     updated_str, current_days, day_notes, day_statuses = fetch_from_yasno(today_dt)
     today_status = day_statuses.get(today_str)
+
+    day_sources: dict[str, str] = {
+        d: SOURCE_YASNO for d, v in current_days.items() if v is not None
+    }
+    alerts_updated_by_date: dict[str, str] = {}
+
+    for target_dt, date_str, is_tomorrow in (
+        (today_dt, today_str, False),
+        (tomorrow_dt, tomorrow_str, True),
+    ):
+        if current_days.get(date_str) is None:
+            fb_updated, fb_intervals = fetch_from_alerts_energy(
+                target_dt, is_tomorrow
+            )
+            if fb_intervals is not None:
+                current_days[date_str] = fb_intervals
+                day_sources[date_str] = SOURCE_ALERTS
+                if fb_updated:
+                    alerts_updated_by_date[date_str] = fb_updated
+
     summary = " | ".join(
-        f"{d}: {format_day_status_log(current_days[d])}"
+        f"{d} [{day_sources.get(d, '—')}]: {format_day_status_log(current_days[d])}"
         for d in (today_str, tomorrow_str)
     )
     print(
-        f"[SOURCE] YASNO API | обновлено={updated_str} | "
+        f"[SOURCE] {SOURCE_YASNO} обновлено={updated_str} | "
         f"today_status={today_status or 'неизвестно'} | {summary}"
     )
 
@@ -393,6 +576,7 @@ def main() -> None:
             today_str=today_str,
             today_status=today_status,
             restored_outages=restored_outages,
+            restored_source=day_sources.get(today_str),
         )
         send_to_topic(emergency_text)
         intermediate_state = dict(pruned_state)
@@ -412,7 +596,9 @@ def main() -> None:
     if will_send_schedule:
         message_text = build_message(
             updated_str,
+            alerts_updated_by_date,
             current_days,
+            day_sources,
             day_meta,
             day_notes,
             is_first_run,
