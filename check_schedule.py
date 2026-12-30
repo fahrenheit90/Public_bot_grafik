@@ -14,6 +14,9 @@ TARGET_QUEUE = os.environ.get("TARGET_QUEUE", "17.1")
 STATE_FILE = os.environ.get("STATE_FILE", "dtek_17_1_state.json")
 LOCAL_TZ = ZoneInfo("Europe/Kyiv")
 
+EMERGENCY_KEY = "_emergency_active"
+EMERGENCY_STATUS = "EmergencyShutdowns"
+
 YASNO_URL = (
     "https://app.yasno.ua/api/blackout-service/public/shutdowns/"
     "regions/3/dsos/301/planned-outages"
@@ -85,9 +88,26 @@ def merge_intervals(intervals: list[list[str]]) -> list[list[str]]:
     ]
 
 
+def format_status_ru(status: str | None) -> str:
+    if status == EMERGENCY_STATUS:
+        return "экстренные (аварийные) отключения"
+    if status == "ScheduleApplies":
+        return "действует плановый график"
+    if status == "WaitingForSchedule":
+        return "ожидается публикация графика"
+    if status:
+        return f"статус YASNO: {status}"
+    return "неизвестно"
+
+
 def parse_yasno_data(
     data: dict[str, Any], today_dt: date
-) -> tuple[str, dict[str, list[list[str]] | None], dict[str, str]]:
+) -> tuple[
+    str,
+    dict[str, list[list[str]] | None],
+    dict[str, str],
+    dict[str, str],
+]:
     queue_data = data.get(TARGET_QUEUE)
     if not isinstance(queue_data, dict):
         raise ValueError(
@@ -106,6 +126,7 @@ def parse_yasno_data(
         tomorrow_str: None,
     }
     day_notes: dict[str, str] = {}
+    day_statuses: dict[str, str] = {}
 
     for day_key in ("today", "tomorrow"):
         entry = queue_data.get(day_key)
@@ -128,6 +149,9 @@ def parse_yasno_data(
             continue
 
         status = str(entry.get("status") or "").strip()
+        if status:
+            day_statuses[date_str] = status
+
         if status == "ScheduleApplies":
             raw_slots = entry.get("slots")
             if not isinstance(raw_slots, list):
@@ -148,18 +172,27 @@ def parse_yasno_data(
         elif status == "WaitingForSchedule":
             day_outages[date_str] = None
             print(f"[YASNO] Для {date_str} статус WaitingForSchedule (графика ещё нет).")
+        elif status == EMERGENCY_STATUS:
+            day_outages[date_str] = None
+            day_notes[date_str] = "экстренные отключения"
+            print(f"[YASNO] Для {date_str} статус {EMERGENCY_STATUS} (экстренные отключения).")
         else:
             day_outages[date_str] = None
             if status:
                 day_notes[date_str] = f"статус YASNO: {status}"
             print(f"[YASNO] Нестандартный статус для {date_str}: {status!r}")
 
-    return updated_str, day_outages, day_notes
+    return updated_str, day_outages, day_notes, day_statuses
 
 
 def fetch_from_yasno(
     today_dt: date,
-) -> tuple[str, dict[str, list[list[str]] | None], dict[str, str]]:
+) -> tuple[
+    str,
+    dict[str, list[list[str]] | None],
+    dict[str, str],
+    dict[str, str],
+]:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -186,6 +219,36 @@ def format_day_status_log(outages: list[list[str]] | None) -> str:
     if len(outages) == 0:
         return "отключений не планируется"
     return ", ".join(f"{s[0]}–{s[1]}" for s in outages)
+
+
+def build_emergency_message(
+    is_emergency_now: bool,
+    updated_str: str,
+    today_str: str,
+    today_status: str | None,
+    restored_outages: list[list[str]] | None = None,
+) -> str:
+    if is_emergency_now:
+        title = "🚨 <b>Введены экстренные отключения!</b>"
+        body = f"На <b>{today_str}</b> плановый график временно не действует."
+    else:
+        title = "✅ <b>Экстренные отключения отменены!</b>"
+        status_text = html.escape(format_status_ru(today_status))
+        body = f"На <b>{today_str}</b>: {status_text}."
+        if restored_outages is not None:
+            if len(restored_outages) == 0:
+                body += "\n• отключений не планируется"
+            else:
+                intervals = "\n".join(f"• {s} – {e}" for s, e in restored_outages)
+                body += f"\n\nГрафик на <b>{today_str}</b>:\n{intervals}"
+
+    return "\n".join([
+        f"{title}\n",
+        f"⚡️ <b>{REGION_LABEL} | Группа {TARGET_QUEUE}</b>",
+        f"🕒 <i>Обновлено: {html.escape(updated_str)}</i>",
+        "📡 <i>Источник: YASNO API</i>\n",
+        body,
+    ])
 
 
 def build_message(
@@ -262,12 +325,16 @@ def main() -> None:
         tomorrow_str: ("Завтра", WEEKDAYS_RU[tomorrow_dt.weekday()]),
     }
 
-    updated_str, current_days, day_notes = fetch_from_yasno(today_dt)
+    updated_str, current_days, day_notes, day_statuses = fetch_from_yasno(today_dt)
+    today_status = day_statuses.get(today_str)
     summary = " | ".join(
         f"{d}: {format_day_status_log(current_days[d])}"
         for d in (today_str, tomorrow_str)
     )
-    print(f"[SOURCE] YASNO API | обновлено={updated_str} | {summary}")
+    print(
+        f"[SOURCE] YASNO API | обновлено={updated_str} | "
+        f"today_status={today_status or 'неизвестно'} | {summary}"
+    )
 
     last_state = load_state()
     is_first_run = last_state is None
@@ -290,15 +357,59 @@ def main() -> None:
         if not is_first_run
         else set()
     )
+    will_send_schedule = bool(
+        (is_first_run and published_current) or new_dates or modified_dates
+    )
 
-    next_state: dict[str, Any] = {}
+    pruned_state: dict[str, Any] = {}
     for date_key, slots in base_state.items():
         parsed = parse_date_key(date_key)
         if parsed is not None and parsed >= today_dt:
-            next_state[date_key] = slots
-    next_state.update(published_current)
+            pruned_state[date_key] = slots
 
-    if (is_first_run and published_current) or new_dates or modified_dates:
+    was_emergency = bool(base_state.get(EMERGENCY_KEY, False))
+    next_emergency_flag = was_emergency
+    emergency_changed = False
+
+    if today_status:
+        is_emergency_now = today_status == EMERGENCY_STATUS
+        next_emergency_flag = is_emergency_now
+        emergency_changed = is_emergency_now != was_emergency
+    else:
+        print(
+            f"[YASNO] Статус на сегодня ({today_str}) отсутствует — "
+            "флаг экстренных отключений не меняем."
+        )
+
+    if emergency_changed:
+        restored_outages = (
+            published_current.get(today_str)
+            if not next_emergency_flag and not will_send_schedule
+            else None
+        )
+        emergency_text = build_emergency_message(
+            is_emergency_now=next_emergency_flag,
+            updated_str=updated_str,
+            today_str=today_str,
+            today_status=today_status,
+            restored_outages=restored_outages,
+        )
+        send_to_topic(emergency_text)
+        intermediate_state = dict(pruned_state)
+        intermediate_state[EMERGENCY_KEY] = next_emergency_flag
+        save_state(intermediate_state)
+        print(
+            "Уведомление об экстренных отключениях отправлено "
+            f"({EMERGENCY_KEY}={next_emergency_flag})."
+        )
+    else:
+        intermediate_state = base_state
+
+    next_state = dict(pruned_state)
+    next_state.update(published_current)
+    next_state[EMERGENCY_KEY] = next_emergency_flag
+
+    if will_send_schedule:
         message_text = build_message(
             updated_str,
             current_days,
@@ -310,13 +421,17 @@ def main() -> None:
         )
         send_to_topic(message_text)
         save_state(next_state)
-        print("Уведомление отправлено и состояние сохранено.")
-    elif next_state != base_state:
+        print("Уведомление о графике отправлено и состояние сохранено.")
+    elif next_state != intermediate_state:
         save_state(next_state)
-        print("Прошедшие дни убраны из состояния — уведомление не требуется.")
+        print(
+            "Состояние обновлено (очистка старых дней / флаг экстренных) — "
+            "уведомление о графике не требуется."
+        )
     elif not published_current:
-        print("Информации по графику на сегодня и завтра пока нет — уведомление не отправляется.")
-    else:
+        if not emergency_changed:
+            print("Информации по графику на сегодня и завтра пока нет — уведомление не отправляется.")
+    elif not emergency_changed:
         print("Изменений по очереди не обнаружено.")
 
 
